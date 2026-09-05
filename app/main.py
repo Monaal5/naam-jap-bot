@@ -4,13 +4,17 @@ Handles WhatsApp webhook verification and incoming messages.
 Also provides a local /chat endpoint for testing without WhatsApp.
 """
 
-from fastapi import FastAPI, Request, Query, HTTPException
+from fastapi import FastAPI, Request, Query, HTTPException, BackgroundTasks
 from fastapi.responses import HTMLResponse, PlainTextResponse, JSONResponse
 from pydantic import BaseModel
+import asyncio
 
 from app.config import config
 from app.gemini_engine import gemini_engine
 from app.whatsapp_client import send_message, mark_as_read
+
+# Keep track of processed message IDs to prevent duplicate processing from Meta retries
+processed_message_ids = set()
 
 # -------------------------------------------------------
 # App Initialization
@@ -443,58 +447,20 @@ async def verify_webhook(
     raise HTTPException(status_code=403, detail="Verification failed")
 
 
-# -------------------------------------------------------
-# WhatsApp Webhook — Incoming Messages (POST)
-# -------------------------------------------------------
-@app.post("/webhook")
-async def handle_webhook(request: Request):
+async def process_whatsapp_message(sender_phone: str, message_id: str, user_message: str):
     """
-    Receives incoming WhatsApp messages from Meta's webhook.
-    ALWAYS returns HTTP 200 to Meta — this prevents Meta from
-    retrying or disabling the webhook due to errors.
+    Background task to process the incoming WhatsApp message,
+    get response from Gemini, and send the reply back.
     """
-    # ✅ CRITICAL: Always return 200 to Meta, no matter what happens
     try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse(status_code=200, content={"status": "ok"})
-
-    try:
-        # Navigate the nested webhook payload structure
-        entry = body.get("entry", [{}])[0]
-        changes = entry.get("changes", [{}])[0]
-        value = changes.get("value", {})
-        messages = value.get("messages", [])
-
-        if not messages:
-            # Status update (delivered, read, etc.) — acknowledge and ignore
-            return JSONResponse(status_code=200, content={"status": "ok"})
-
-        # Process the first message
-        msg = messages[0]
-        msg_type = msg.get("type", "")
-        sender_phone = msg.get("from", "")
-        message_id = msg.get("id", "")
-
         # Mark message as read immediately (blue ticks)
         mark_as_read(message_id)
-
-        # We only handle text messages for now
-        if msg_type != "text":
-            send_message(
-                sender_phone,
-                "🙏 I can only process text messages right now. Please send me a text!"
-            )
-            return JSONResponse(status_code=200, content={"status": "ok"})
-
-        user_message = msg["text"]["body"].strip()
-        print(f"\n  📩 Message from {sender_phone}: {user_message}")
 
         # Handle special reset commands
         if user_message.lower() in ["/reset", "/clear", "/new"]:
             gemini_engine.clear_session(sender_phone)
             send_message(sender_phone, "🔄 Chat history cleared! Let's start fresh. 🙏")
-            return JSONResponse(status_code=200, content={"status": "ok"})
+            return
 
         # Detect greetings and send Naam Jap welcome message
         GREETINGS = [
@@ -522,21 +488,83 @@ async def handle_webhook(request: Request):
                 "🙏 *Hare Krishna!*"
             )
             send_message(sender_phone, welcome)
-            return JSONResponse(status_code=200, content={"status": "ok"})
+            return
 
         # Get AI response from Gemini for all other messages
-        try:
-            ai_reply = await gemini_engine.get_response(sender_phone, user_message)
-            print(f"  🤖 Reply: {ai_reply[:100]}...")
-            send_message(sender_phone, ai_reply)
-        except Exception as e:
-            print(f"  ❌ Gemini error: {e}")
+        ai_reply = await gemini_engine.get_response(sender_phone, user_message)
+        print(f"  🤖 Reply: {ai_reply[:100]}...")
+        send_message(sender_phone, ai_reply)
+
+    except Exception as e:
+        print(f"  ❌ Error processing message: {e}")
+        send_message(
+            sender_phone,
+            "🙏 Sorry, I'm having a moment. Please try again in a few seconds!"
+        )
+
+
+# -------------------------------------------------------
+# WhatsApp Webhook — Incoming Messages (POST)
+# -------------------------------------------------------
+@app.post("/webhook")
+async def handle_webhook(request: Request, background_tasks: BackgroundTasks):
+    """
+    Receives incoming WhatsApp messages from Meta's webhook.
+    ALWAYS returns HTTP 200 to Meta immediately, and processes 
+    the message in a background task to prevent timeouts and retries.
+    """
+    # ✅ CRITICAL: Always return 200 to Meta, no matter what happens
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse(status_code=200, content={"status": "ok"})
+
+    try:
+        # Navigate the nested webhook payload structure
+        entry = body.get("entry", [{}])[0]
+        changes = entry.get("changes", [{}])[0]
+        value = changes.get("value", {})
+        messages = value.get("messages", [])
+
+        if not messages:
+            # Status update (delivered, read, etc.) — acknowledge and ignore
+            return JSONResponse(status_code=200, content={"status": "ok"})
+
+        # Process the first message
+        msg = messages[0]
+        msg_type = msg.get("type", "")
+        sender_phone = msg.get("from", "")
+        message_id = msg.get("id", "")
+
+        # ✅ Check if we have already processed this message ID to prevent duplicates
+        if message_id in processed_message_ids:
+            print(f"  ⏭️ Duplicate message received (ID: {message_id}). Ignoring.")
+            return JSONResponse(status_code=200, content={"status": "ok"})
+        
+        # Add to processed set
+        processed_message_ids.add(message_id)
+        
+        # Limit size of processed_message_ids to prevent memory leak
+        if len(processed_message_ids) > 1000:
+            # simple clear, realistically we don't receive 1000 messages in the timeout window
+            processed_message_ids.clear()
+            processed_message_ids.add(message_id)
+
+        # We only handle text messages for now
+        if msg_type != "text":
             send_message(
                 sender_phone,
-                "🙏 Sorry, I'm having a moment. Please try again in a few seconds!"
+                "🙏 I can only process text messages right now. Please send me a text!"
             )
+            return JSONResponse(status_code=200, content={"status": "ok"})
 
-        # ✅ Always return 200 to Meta
+        user_message = msg["text"]["body"].strip()
+        print(f"\n  📩 Message from {sender_phone}: {user_message}")
+
+        # ✅ Process the message in a background task so we can return 200 OK to Meta instantly
+        background_tasks.add_task(process_whatsapp_message, sender_phone, message_id, user_message)
+
+        # ✅ Always return 200 to Meta instantly
         return JSONResponse(status_code=200, content={"status": "ok"})
 
     except Exception as e:

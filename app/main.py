@@ -407,9 +407,9 @@ async def health():
 # -------------------------------------------------------
 # Core Bot Dialogue & Logic Engine
 # -------------------------------------------------------
-def process_user_logic(user_id: str, message: str) -> dict:
+async def process_user_logic_async(user_id: str, message: str) -> dict:
     """
-    Process incoming user text or button payload.
+    Process incoming user text or button payload asynchronously.
     Returns dict:
       {
         "reply": str,
@@ -478,17 +478,22 @@ def process_user_logic(user_id: str, message: str) -> dict:
             "buttons": MESSAGE_02_BUTTONS
         }
 
-    # 4. Check if user is entering Count / Amount
-    if state.get("awaiting_count"):
-        # Search for numbers in user input
-        digits = re.findall(r'\d+', message)
+    # 4. Check if user input contains numbers (Count / Amount entry)
+    digits = re.findall(r'\d+', message)
+    if digits or state.get("awaiting_count"):
         if digits:
             amount = int(digits[0])
-            log_type = state.get("log_type", "Counts")
+            # Determine log_type
+            if "maala" in msg_lower:
+                log_type = "Maala"
+            elif "count" in msg_lower:
+                log_type = "Counts"
+            else:
+                log_type = state.get("log_type", "Counts")
 
             # Extract user name if provided along with number
             words = [w for w in message.split() if not w.isdigit()]
-            name = " ".join(words).strip() if words else "Sadh Sangat Ji"
+            name = " ".join(words).strip() if words else state.get("user_name", "Sadh Sangat Ji")
 
             now = datetime.datetime.now()
             date_str = now.strftime("%Y-%m-%d")
@@ -496,8 +501,8 @@ def process_user_logic(user_id: str, message: str) -> dict:
             numerical_equiv = amount * 108 if log_type.lower() == "maala" else amount
             message_id = f"msg_{int(now.timestamp())}"
 
-            # Append to Google Sheets
-            sheets_client.append_naam_jap_log(
+            # Append row to Google Sheets
+            log_success = sheets_client.append_naam_jap_log(
                 date_str=date_str,
                 time_str=time_str,
                 name=name,
@@ -510,8 +515,9 @@ def process_user_logic(user_id: str, message: str) -> dict:
             )
 
             # Clear awaiting count state
-            user_states[user_id] = {"awaiting_count": False, "last_amount": amount, "last_type": log_type}
+            user_states[user_id] = {"awaiting_count": False, "last_amount": amount, "last_type": log_type, "user_name": name}
 
+            # Return Message 03 + Buttons
             return {
                 "reply": MESSAGE_03_TEXT,
                 "buttons": MESSAGE_03_BUTTONS
@@ -522,16 +528,15 @@ def process_user_logic(user_id: str, message: str) -> dict:
                 "buttons": []
             }
 
-    # 5. Default Fallback / Gemini AI for General Questions
+    # 5. Gemini AI for General Spiritual Questions
     if gemini_engine.client:
-        ai_response = asyncio.run(gemini_engine.get_response(user_id, message)) if not asyncio.iscoroutinefunction(gemini_engine.get_response) else None
-        # Note: calling sync/async correctly depending on context
+        ai_response = await gemini_engine.get_response(user_id, message)
         return {
             "reply": f"{ai_response}\n\n{MESSAGE_02_TEXT}",
             "buttons": MESSAGE_02_BUTTONS
         }
 
-    # Default fallback when Gemini is disabled
+    # Default fallback
     return {
         "reply": MESSAGE_02_TEXT,
         "buttons": MESSAGE_02_BUTTONS
@@ -549,11 +554,7 @@ class ChatRequest(BaseModel):
 @app.post("/chat")
 async def local_chat(req: ChatRequest):
     """Direct chat endpoint for local web testing."""
-    result = process_user_logic(req.user_id, req.message)
-    if "ai_reply" not in result and gemini_engine.client and req.message.strip().lower() not in ["hi", "hello", "start", "/start", "btn_maala", "btn_counts", "btn_undo", "btn_reenter", "btn_new_jaap", "maala", "counts", "1", "2"] and not user_states.get(req.user_id, {}).get("awaiting_count"):
-        ai_text = await gemini_engine.get_response(req.user_id, req.message)
-        result["reply"] = ai_text + f"\n\n{MESSAGE_02_TEXT}"
-        result["buttons"] = MESSAGE_02_BUTTONS
+    result = await process_user_logic_async(req.user_id, req.message)
     return result
 
 
@@ -582,25 +583,22 @@ async def process_whatsapp_message(sender_phone: str, message_id: str, user_mess
     """
     try:
         mark_as_read(message_id)
-        res = process_user_logic(sender_phone, user_message)
 
-        # Handle general non-flow messages with Gemini if not handled
-        if user_message.strip().lower() not in ["hi", "hello", "start", "/start", "btn_maala", "btn_counts", "btn_undo", "btn_reenter", "btn_new_jaap", "maala", "counts", "1", "2"] and not user_states.get(sender_phone, {}).get("awaiting_count"):
-            if gemini_engine.client:
-                ai_text = await gemini_engine.get_response(sender_phone, user_message)
-                send_message(sender_phone, ai_text)
-                send_interactive_buttons(sender_phone, MESSAGE_02_TEXT, MESSAGE_02_BUTTONS)
-                return
+        # Process through core logic
+        res = await process_user_logic_async(sender_phone, user_message)
 
-        # If MESSAGE 01 is present (e.g. first greeting)
-        if "reply_01" in res:
+        # 1. Send preceding greeting message if present (MESSAGE_01)
+        if res.get("reply_01"):
             send_message(sender_phone, res["reply_01"])
 
-        # Send main reply with interactive buttons if available
-        if res.get("buttons"):
-            send_interactive_buttons(sender_phone, res["reply"], res["buttons"])
-        else:
-            send_message(sender_phone, res["reply"])
+        # 2. Send main reply message + interactive buttons
+        reply_text = res.get("reply", "")
+        buttons = res.get("buttons", [])
+
+        if buttons:
+            send_interactive_buttons(sender_phone, reply_text, buttons)
+        elif reply_text:
+            send_message(sender_phone, reply_text)
 
     except Exception as e:
         print(f"  ❌ Error processing WhatsApp message: {e}")

@@ -8,21 +8,67 @@ from fastapi import FastAPI, Request, Query, HTTPException, BackgroundTasks
 from fastapi.responses import HTMLResponse, PlainTextResponse, JSONResponse
 from pydantic import BaseModel
 import asyncio
+import re
+import datetime
 
 from app.config import config
 from app.gemini_engine import gemini_engine
-from app.whatsapp_client import send_message, mark_as_read
+from app.whatsapp_client import send_message, send_interactive_buttons, mark_as_read
+from app.sheets_client import sheets_client
 
 # Keep track of processed message IDs to prevent duplicate processing from Meta retries
 processed_message_ids = set()
+
+# User conversation session states
+# Structure: { phone_or_id: {"log_type": "Maala"|"Counts", "awaiting_count": bool, "user_name": str} }
+user_states = {}
+
+# -------------------------------------------------------
+# Message Templates from Specifications
+# -------------------------------------------------------
+
+MESSAGE_01_TEXT = (
+    "Sat Sri Akal Sadh Sangat Ji\n"
+    "Welcome to Naam Jap recorder.\n"
+    "Jaap:\n"
+    "ੴ ਸਤਿ ਨਾਮੁ ਕਰਤਾ ਪੁਰਖੁ ਨਿਰਭਉ ਨਿਰਵੈਰੁ ਅਕਾਲ ਮੂਰਤਿ ਅਜੂਨੀ ਸੈਭੰ ਗੁਰ ਪ੍ਰਸਾਦਿ ॥\n"
+    "ਜਪੁ ॥\n"
+    "ਆਦਿ ਸਚੁ ਜੁਗਾਦਿ ਸਚੁ ॥ ਹੈ ਭੀ ਸਚੁ ਨਾਨਕ ਹੋਸੀ ਭੀ ਸਚੁ ॥\n"
+    "Ik Oangkar Sat Nam Karta Purakh Nirbhau Nirvair Akaal Moorat Ajooni Saibhang Gur Prasad ||\n"
+    "Jap||\n"
+    "Aad Sach Jugaad SachHai Bhee Sach Nanak Hosee Bhee Sach||"
+)
+
+MESSAGE_02_TEXT = (
+    "Would you like to report\n"
+    "• 1. Maala\n"
+    "• 2. Counts"
+)
+
+MESSAGE_02_BUTTONS = [
+    {"id": "btn_maala", "title": "Maala"},
+    {"id": "btn_counts", "title": "Counts"}
+]
+
+MESSAGE_03_TEXT = (
+    "• Thank you. Your Jaap has been recorded.\n\n"
+    "• If you (the jap member) made a mistake, please choose an option below:"
+)
+
+MESSAGE_03_BUTTONS = [
+    {"id": "btn_undo", "title": "Undo Last Entry"},
+    {"id": "btn_reenter", "title": "Re-enter Jaap"},
+    {"id": "btn_new_jaap", "title": "Report New Jaap"}
+]
+
 
 # -------------------------------------------------------
 # App Initialization
 # -------------------------------------------------------
 app = FastAPI(
     title="Naam Jap 🙏",
-    description="WhatsApp Chatbot powered by Google Gemini AI",
-    version="1.0.0",
+    description="WhatsApp Chatbot powered by Google Gemini AI & Sheets",
+    version="1.1.0",
 )
 
 
@@ -34,11 +80,11 @@ async def startup():
 
 
 # -------------------------------------------------------
-# Home Page — Beautiful landing page for the bot
+# Home Page — Interactive Web Chat Tester
 # -------------------------------------------------------
 @app.get("/", response_class=HTMLResponse)
 async def home():
-    """Landing page with bot info and a built-in chat tester."""
+    """Landing page with bot info and built-in interactive chat tester."""
     return """
     <!DOCTYPE html>
     <html lang="en">
@@ -62,33 +108,32 @@ async def home():
             
             .header {
                 text-align: center;
-                padding: 40px 20px 20px;
+                padding: 30px 20px 15px;
                 animation: fadeInDown 0.6s ease;
             }
             
             .header h1 {
-                font-size: 2.5rem;
+                font-size: 2.3rem;
                 font-weight: 700;
                 background: linear-gradient(135deg, #25D366, #128C7E, #075E54);
                 -webkit-background-clip: text;
                 -webkit-text-fill-color: transparent;
                 background-clip: text;
-                margin-bottom: 8px;
+                margin-bottom: 6px;
             }
             
             .header p {
                 color: #a0a0b0;
-                font-size: 1rem;
+                font-size: 0.95rem;
                 font-weight: 300;
             }
             
             .status-bar {
                 display: flex;
-                gap: 16px;
+                gap: 12px;
                 justify-content: center;
-                margin: 20px 0;
+                margin: 15px 0;
                 flex-wrap: wrap;
-                animation: fadeInUp 0.6s ease 0.2s both;
             }
             
             .status-pill {
@@ -112,7 +157,7 @@ async def home():
             .chat-container {
                 width: 100%;
                 max-width: 480px;
-                margin: 10px 20px 40px;
+                margin: 10px 20px 30px;
                 background: rgba(255,255,255,0.04);
                 border-radius: 20px;
                 border: 1px solid rgba(255,255,255,0.08);
@@ -120,13 +165,12 @@ async def home():
                 overflow: hidden;
                 display: flex;
                 flex-direction: column;
-                height: 500px;
-                animation: fadeInUp 0.6s ease 0.4s both;
+                height: 540px;
                 box-shadow: 0 20px 60px rgba(0,0,0,0.3);
             }
             
             .chat-header {
-                padding: 16px 20px;
+                padding: 14px 20px;
                 background: rgba(37, 211, 102, 0.1);
                 border-bottom: 1px solid rgba(255,255,255,0.06);
                 display: flex;
@@ -150,7 +194,7 @@ async def home():
             .messages {
                 flex: 1;
                 overflow-y: auto;
-                padding: 20px;
+                padding: 16px;
                 display: flex;
                 flex-direction: column;
                 gap: 12px;
@@ -159,10 +203,10 @@ async def home():
             }
             
             .message {
-                max-width: 80%;
+                max-width: 85%;
                 padding: 10px 14px;
                 border-radius: 16px;
-                font-size: 0.9rem;
+                font-size: 0.88rem;
                 line-height: 1.5;
                 animation: msgPop 0.3s ease;
                 white-space: pre-wrap;
@@ -181,25 +225,31 @@ async def home():
                 border-bottom-right-radius: 4px;
             }
             
-            .message.typing {
-                align-self: flex-start;
-                background: rgba(255,255,255,0.08);
-                border-bottom-left-radius: 4px;
+            .button-row {
+                display: flex;
+                gap: 8px;
+                margin-top: 10px;
+                flex-wrap: wrap;
             }
-            
-            .typing-dots {
-                display: flex; gap: 4px;
+
+            .opt-btn {
+                background: #48bb78;
+                color: white;
+                border: none;
+                padding: 8px 16px;
+                border-radius: 20px;
+                font-size: 0.85rem;
+                font-weight: 600;
+                cursor: pointer;
+                transition: all 0.2s ease;
+                box-shadow: 0 4px 10px rgba(72, 187, 120, 0.25);
             }
-            
-            .typing-dots span {
-                width: 7px; height: 7px;
-                border-radius: 50%;
-                background: #a0a0b0;
-                animation: typingBounce 1.2s infinite;
+
+            .opt-btn:hover {
+                background: #38a169;
+                transform: translateY(-2px);
+                box-shadow: 0 6px 14px rgba(72, 187, 120, 0.35);
             }
-            
-            .typing-dots span:nth-child(2) { animation-delay: 0.2s; }
-            .typing-dots span:nth-child(3) { animation-delay: 0.4s; }
             
             .chat-input-area {
                 padding: 12px 16px;
@@ -218,14 +268,9 @@ async def home():
                 font-family: 'Inter', sans-serif;
                 font-size: 0.9rem;
                 outline: none;
-                transition: border-color 0.2s;
             }
             
-            .chat-input-area input:focus {
-                border-color: #25D366;
-            }
-            
-            .chat-input-area input::placeholder { color: #606070; }
+            .chat-input-area input:focus { border-color: #25D366; }
             
             .send-btn {
                 width: 42px; height: 42px;
@@ -238,71 +283,39 @@ async def home():
                 display: flex;
                 align-items: center;
                 justify-content: center;
-                transition: transform 0.15s, box-shadow 0.15s;
-            }
-            
-            .send-btn:hover {
-                transform: scale(1.05);
-                box-shadow: 0 4px 15px rgba(37, 211, 102, 0.3);
-            }
-            
-            .send-btn:active { transform: scale(0.95); }
-            
-            /* Animations */
-            @keyframes fadeInDown {
-                from { opacity: 0; transform: translateY(-20px); }
-                to { opacity: 1; transform: translateY(0); }
-            }
-            
-            @keyframes fadeInUp {
-                from { opacity: 0; transform: translateY(20px); }
-                to { opacity: 1; transform: translateY(0); }
             }
             
             @keyframes msgPop {
-                from { opacity: 0; transform: scale(0.9); }
+                from { opacity: 0; transform: scale(0.95); }
                 to { opacity: 1; transform: scale(1); }
-            }
-            
-            @keyframes typingBounce {
-                0%, 60%, 100% { transform: translateY(0); }
-                30% { transform: translateY(-6px); }
             }
         </style>
     </head>
     <body>
         <div class="header">
             <h1>🙏 Naam Jap</h1>
-            <p>WhatsApp Chatbot — Powered by Gemini AI</p>
+            <p>WhatsApp Interactive Chatbot</p>
         </div>
         
         <div class="status-bar">
-            <div class="status-pill">
-                <span class="dot green"></span> Server Online
-            </div>
-            <div class="status-pill" id="gemini-status">
-                <span class="dot yellow"></span> Checking Gemini...
-            </div>
-            <div class="status-pill" id="whatsapp-status">
-                <span class="dot yellow"></span> WhatsApp
-            </div>
+            <div class="status-pill"><span class="dot green"></span> Server Online</div>
+            <div class="status-pill" id="gemini-status"><span class="dot yellow"></span> Checking...</div>
+            <div class="status-pill" id="whatsapp-status"><span class="dot yellow"></span> WhatsApp</div>
         </div>
         
         <div class="chat-container">
             <div class="chat-header">
                 <div class="chat-avatar">🙏</div>
                 <div>
-                    <div class="chat-title">Naam Jap</div>
-                    <div class="chat-subtitle">● Online — Test Chat</div>
+                    <div class="chat-title">Naam Jap Bot</div>
+                    <div class="chat-subtitle">● Online — Clickable Options Supported</div>
                 </div>
             </div>
             
-            <div class="messages" id="messages">
-                <div class="message bot">🙏 Namaste! I'm Naam Jap, your AI assistant. Try sending me a message below!</div>
-            </div>
+            <div class="messages" id="messages"></div>
             
             <div class="chat-input-area">
-                <input type="text" id="chatInput" placeholder="Type a message..." autocomplete="off" />
+                <input type="text" id="chatInput" placeholder="Type a message or click an option..." autocomplete="off" />
                 <button class="send-btn" id="sendBtn" title="Send">➤</button>
             </div>
         </div>
@@ -312,82 +325,65 @@ async def home():
             const input = document.getElementById('chatInput');
             const sendBtn = document.getElementById('sendBtn');
             
-            // Check status on load
             fetch('/health').then(r => r.json()).then(data => {
-                const geminiEl = document.getElementById('gemini-status');
-                const waEl = document.getElementById('whatsapp-status');
-                
-                if (data.gemini === 'connected') {
-                    geminiEl.innerHTML = '<span class="dot green"></span> Gemini Connected';
-                } else {
-                    geminiEl.innerHTML = '<span class="dot red"></span> Gemini Not Set';
-                }
-                
-                if (data.whatsapp === 'configured') {
-                    waEl.innerHTML = '<span class="dot green"></span> WhatsApp Ready';
-                } else {
-                    waEl.innerHTML = '<span class="dot yellow"></span> WhatsApp Pending';
-                }
+                document.getElementById('gemini-status').innerHTML = data.gemini === 'connected' ? 
+                    '<span class="dot green"></span> Gemini Ready' : '<span class="dot yellow"></span> Gemini Standby';
+                document.getElementById('whatsapp-status').innerHTML = data.whatsapp === 'configured' ? 
+                    '<span class="dot green"></span> WhatsApp Ready' : '<span class="dot yellow"></span> Local Mode';
             });
             
-            function addMessage(text, type) {
+            function addMessage(text, type, buttons) {
                 const div = document.createElement('div');
                 div.className = 'message ' + type;
                 div.textContent = text;
-                messagesEl.appendChild(div);
-                messagesEl.scrollTop = messagesEl.scrollHeight;
-                return div;
-            }
-            
-            function showTyping() {
-                const div = document.createElement('div');
-                div.className = 'message typing';
-                div.id = 'typing';
-                div.innerHTML = '<div class="typing-dots"><span></span><span></span><span></span></div>';
-                messagesEl.appendChild(div);
-                messagesEl.scrollTop = messagesEl.scrollHeight;
-            }
-            
-            function removeTyping() {
-                const el = document.getElementById('typing');
-                if (el) el.remove();
-            }
-            
-            async function sendMessage() {
-                const text = input.value.trim();
-                if (!text) return;
                 
-                addMessage(text, 'user');
+                if (buttons && buttons.length > 0) {
+                    const btnRow = document.createElement('div');
+                    btnRow.className = 'button-row';
+                    buttons.forEach(btn => {
+                        const b = document.createElement('button');
+                        b.className = 'opt-btn';
+                        b.textContent = btn.title;
+                        b.onclick = () => handleSend(btn.id, btn.title);
+                        btnRow.appendChild(b);
+                    });
+                    div.appendChild(btnRow);
+                }
+                
+                messagesEl.appendChild(div);
+                messagesEl.scrollTop = messagesEl.scrollHeight;
+            }
+            
+            async function handleSend(payloadText, displayText) {
+                const sendVal = payloadText || input.value.trim();
+                const showVal = displayText || sendVal;
+                if (!sendVal) return;
+                
+                addMessage(showVal, 'user');
                 input.value = '';
-                input.disabled = true;
-                sendBtn.disabled = true;
-                showTyping();
                 
                 try {
                     const res = await fetch('/chat', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ message: text, user_id: 'local_tester' })
+                        body: JSON.stringify({ message: sendVal, user_id: 'local_tester' })
                     });
                     const data = await res.json();
-                    removeTyping();
-                    addMessage(data.reply, 'bot');
+                    
+                    if (data.reply_01) {
+                        addMessage(data.reply_01, 'bot');
+                    }
+                    addMessage(data.reply, 'bot', data.buttons);
                 } catch (err) {
-                    removeTyping();
                     addMessage('❌ Error connecting to server', 'bot');
                 }
-                
-                input.disabled = false;
-                sendBtn.disabled = false;
-                input.focus();
             }
             
-            sendBtn.addEventListener('click', sendMessage);
-            input.addEventListener('keydown', (e) => {
-                if (e.key === 'Enter') sendMessage();
-            });
+            sendBtn.onclick = () => handleSend();
+            input.onkeydown = (e) => { if (e.key === 'Enter') handleSend(); };
             
-            input.focus();
+            // Auto start session on load
+            handleSend('hi', 'hi');
         </script>
     </body>
     </html>
@@ -399,12 +395,146 @@ async def home():
 # -------------------------------------------------------
 @app.get("/health")
 async def health():
-    """Health check endpoint — also reports configuration status."""
+    """Health check endpoint."""
     return {
         "status": "running",
         "bot": "Naam Jap 🙏",
         "gemini": "connected" if gemini_engine.client else "not_configured",
         "whatsapp": "configured" if config.WHATSAPP_TOKEN else "not_configured",
+    }
+
+
+# -------------------------------------------------------
+# Core Bot Dialogue & Logic Engine
+# -------------------------------------------------------
+def process_user_logic(user_id: str, message: str) -> dict:
+    """
+    Process incoming user text or button payload.
+    Returns dict:
+      {
+        "reply": str,
+        "reply_01": str (optional extra preceding message),
+        "buttons": list[dict] (optional interactive buttons)
+      }
+    """
+    msg_lower = message.strip().lower()
+    state = user_states.get(user_id, {})
+
+    # 1. Check for Initial Greetings / Reset / Start
+    GREETINGS = [
+        "hi", "hello", "hey", "namaste", "namaskar", "sat sri akal",
+        "start", "/start", "/reset", "satsriakal", "sadh sangat ji"
+    ]
+    if msg_lower in GREETINGS or not state:
+        user_states[user_id] = {"awaiting_count": False}
+        return {
+            "reply_01": MESSAGE_01_TEXT,
+            "reply": MESSAGE_02_TEXT,
+            "buttons": MESSAGE_02_BUTTONS
+        }
+
+    # 2. Check for Button 02 Selections: Maala vs Counts
+    if msg_lower in ["btn_maala", "maala", "1", "1. maala"]:
+        user_states[user_id] = {"log_type": "Maala", "awaiting_count": True}
+        return {
+            "reply": "📿 You selected *Maala*.\n\nPlease enter your name and the number of Maalas completed (e.g., '16' or 'Gurpreet 16'):",
+            "buttons": []
+        }
+
+    if msg_lower in ["btn_counts", "counts", "count", "2", "2. counts"]:
+        user_states[user_id] = {"log_type": "Counts", "awaiting_count": True}
+        return {
+            "reply": "🔢 You selected *Counts*.\n\nPlease enter your name and the count completed (e.g., '108' or 'Gurpreet 108'):",
+            "buttons": []
+        }
+
+    # 3. Check for Button 03 Mistake Handling: Undo, Re-enter, New Jap
+    if msg_lower in ["btn_undo", "undo", "undo last entry", "delete"]:
+        success, info = sheets_client.delete_last_user_log(user_id)
+        user_states[user_id] = {"awaiting_count": False}
+        if success:
+            return {
+                "reply": f"🗑️ Your last recorded Jaap entry ({info}) has been undone.\n\n{MESSAGE_02_TEXT}",
+                "buttons": MESSAGE_02_BUTTONS
+            }
+        else:
+            return {
+                "reply": f"⚠️ {info}\n\n{MESSAGE_02_TEXT}",
+                "buttons": MESSAGE_02_BUTTONS
+            }
+
+    if msg_lower in ["btn_reenter", "re-enter jaap", "reenter", "edit"]:
+        sheets_client.delete_last_user_log(user_id)
+        user_states[user_id] = {"awaiting_count": False}
+        return {
+            "reply": f"✏️ Previous entry cleared. Let's record your Jaap again.\n\n{MESSAGE_02_TEXT}",
+            "buttons": MESSAGE_02_BUTTONS
+        }
+
+    if msg_lower in ["btn_new_jaap", "report new jaap", "new jaap"]:
+        user_states[user_id] = {"awaiting_count": False}
+        return {
+            "reply": MESSAGE_02_TEXT,
+            "buttons": MESSAGE_02_BUTTONS
+        }
+
+    # 4. Check if user is entering Count / Amount
+    if state.get("awaiting_count"):
+        # Search for numbers in user input
+        digits = re.findall(r'\d+', message)
+        if digits:
+            amount = int(digits[0])
+            log_type = state.get("log_type", "Counts")
+
+            # Extract user name if provided along with number
+            words = [w for w in message.split() if not w.isdigit()]
+            name = " ".join(words).strip() if words else "Sadh Sangat Ji"
+
+            now = datetime.datetime.now()
+            date_str = now.strftime("%Y-%m-%d")
+            time_str = now.strftime("%H:%M:%S")
+            numerical_equiv = amount * 108 if log_type.lower() == "maala" else amount
+            message_id = f"msg_{int(now.timestamp())}"
+
+            # Append to Google Sheets
+            sheets_client.append_naam_jap_log(
+                date_str=date_str,
+                time_str=time_str,
+                name=name,
+                phone_number=user_id,
+                group="",
+                log_type=log_type,
+                amount=amount,
+                numerical_equiv=numerical_equiv,
+                message_id=message_id
+            )
+
+            # Clear awaiting count state
+            user_states[user_id] = {"awaiting_count": False, "last_amount": amount, "last_type": log_type}
+
+            return {
+                "reply": MESSAGE_03_TEXT,
+                "buttons": MESSAGE_03_BUTTONS
+            }
+        else:
+            return {
+                "reply": f"🙏 Please enter a valid number for your {state.get('log_type', 'Jap')} (e.g. '16' or '108'):",
+                "buttons": []
+            }
+
+    # 5. Default Fallback / Gemini AI for General Questions
+    if gemini_engine.client:
+        ai_response = asyncio.run(gemini_engine.get_response(user_id, message)) if not asyncio.iscoroutinefunction(gemini_engine.get_response) else None
+        # Note: calling sync/async correctly depending on context
+        return {
+            "reply": f"{ai_response}\n\n{MESSAGE_02_TEXT}",
+            "buttons": MESSAGE_02_BUTTONS
+        }
+
+    # Default fallback when Gemini is disabled
+    return {
+        "reply": MESSAGE_02_TEXT,
+        "buttons": MESSAGE_02_BUTTONS
     }
 
 
@@ -418,12 +548,13 @@ class ChatRequest(BaseModel):
 
 @app.post("/chat")
 async def local_chat(req: ChatRequest):
-    """
-    Direct chat endpoint for local testing.
-    Send a message and get an AI response without WhatsApp.
-    """
-    reply = await gemini_engine.get_response(req.user_id, req.message)
-    return {"reply": reply, "user_id": req.user_id}
+    """Direct chat endpoint for local web testing."""
+    result = process_user_logic(req.user_id, req.message)
+    if "ai_reply" not in result and gemini_engine.client and req.message.strip().lower() not in ["hi", "hello", "start", "/start", "btn_maala", "btn_counts", "btn_undo", "btn_reenter", "btn_new_jaap", "maala", "counts", "1", "2"] and not user_states.get(req.user_id, {}).get("awaiting_count"):
+        ai_text = await gemini_engine.get_response(req.user_id, req.message)
+        result["reply"] = ai_text + f"\n\n{MESSAGE_02_TEXT}"
+        result["buttons"] = MESSAGE_02_BUTTONS
+    return result
 
 
 # -------------------------------------------------------
@@ -435,72 +566,45 @@ async def verify_webhook(
     hub_challenge: str = Query(None, alias="hub.challenge"),
     hub_verify_token: str = Query(None, alias="hub.verify_token"),
 ):
-    """
-    Meta sends a GET request to verify the webhook URL.
-    We must return the challenge string if the verify token matches.
-    """
+    """Meta GET verification request."""
     if hub_mode == "subscribe" and hub_verify_token == config.WEBHOOK_VERIFY_TOKEN:
-        print(f"  ✅ Webhook verified successfully!")
+        print("  ✅ Webhook verified successfully!")
         return PlainTextResponse(content=hub_challenge)
 
-    print(f"  ❌ Webhook verification failed — token mismatch")
+    print("  ❌ Webhook verification failed — token mismatch")
     raise HTTPException(status_code=403, detail="Verification failed")
 
 
 async def process_whatsapp_message(sender_phone: str, message_id: str, user_message: str):
     """
-    Background task to process the incoming WhatsApp message,
-    get response from Gemini, and send the reply back.
+    Background task to process WhatsApp message/button click
+    and send responses using Meta Cloud API.
     """
     try:
-        # Mark message as read immediately (blue ticks)
         mark_as_read(message_id)
+        res = process_user_logic(sender_phone, user_message)
 
-        # Handle special reset commands
-        if user_message.lower() in ["/reset", "/clear", "/new"]:
-            gemini_engine.clear_session(sender_phone)
-            send_message(sender_phone, "🔄 Chat history cleared! Let's start fresh. 🙏")
-            return
+        # Handle general non-flow messages with Gemini if not handled
+        if user_message.strip().lower() not in ["hi", "hello", "start", "/start", "btn_maala", "btn_counts", "btn_undo", "btn_reenter", "btn_new_jaap", "maala", "counts", "1", "2"] and not user_states.get(sender_phone, {}).get("awaiting_count"):
+            if gemini_engine.client:
+                ai_text = await gemini_engine.get_response(sender_phone, user_message)
+                send_message(sender_phone, ai_text)
+                send_interactive_buttons(sender_phone, MESSAGE_02_TEXT, MESSAGE_02_BUTTONS)
+                return
 
-        # Detect greetings and send Naam Jap welcome message
-        GREETINGS = [
-            "hello", "hi", "hey", "namaste", "namaskar", "jai shree krishna",
-            "hare krishna", "ram ram", "jai ram", "jai hind", "sat sri akal",
-            "salaam", "salam", "assalam", "good morning", "good evening",
-            "good afternoon", "good night", "hlo", "hii", "hlw", "nm",
-            "namskar", "pranam", "pranam ji", "jai shri ram",
-        ]
-        if user_message.lower() in GREETINGS:
-            welcome = (
-                "🙏 *Jai Shree Ram! Namaste!*\n\n"
-                "Welcome to *Naam Jap* — your divine companion for spiritual guidance, "
-                "daily motivation, and meaningful conversations.\n\n"
-                "━━━━━━━━━━━━━━━━━━━━━\n"
-                "✨ *What I can do for you:*\n"
-                "• 🕉️  Share mantras & spiritual wisdom\n"
-                "• 💬  Answer your questions (anything!)\n"
-                "• 🌸  Offer daily motivation & positivity\n"
-                "• 📖  Discuss scriptures & their meaning\n"
-                "• 🤝  Just chat — I'm always here!\n"
-                "━━━━━━━━━━━━━━━━━━━━━\n\n"
-                "Simply type your message or question and I'll respond with love. 💛\n\n"
-                "_Type /reset anytime to start a fresh conversation._\n\n"
-                "🙏 *Hare Krishna!*"
-            )
-            send_message(sender_phone, welcome)
-            return
+        # If MESSAGE 01 is present (e.g. first greeting)
+        if "reply_01" in res:
+            send_message(sender_phone, res["reply_01"])
 
-        # Get AI response from Gemini for all other messages
-        ai_reply = await gemini_engine.get_response(sender_phone, user_message)
-        print(f"  🤖 Reply: {ai_reply[:100]}...")
-        send_message(sender_phone, ai_reply)
+        # Send main reply with interactive buttons if available
+        if res.get("buttons"):
+            send_interactive_buttons(sender_phone, res["reply"], res["buttons"])
+        else:
+            send_message(sender_phone, res["reply"])
 
     except Exception as e:
-        print(f"  ❌ Error processing message: {e}")
-        send_message(
-            sender_phone,
-            "🙏 Sorry, I'm having a moment. Please try again in a few seconds!"
-        )
+        print(f"  ❌ Error processing WhatsApp message: {e}")
+        send_message(sender_phone, "🙏 Sorry, I encountered an issue. Please try sending your message again!")
 
 
 # -------------------------------------------------------
@@ -508,66 +612,50 @@ async def process_whatsapp_message(sender_phone: str, message_id: str, user_mess
 # -------------------------------------------------------
 @app.post("/webhook")
 async def handle_webhook(request: Request, background_tasks: BackgroundTasks):
-    """
-    Receives incoming WhatsApp messages from Meta's webhook.
-    ALWAYS returns HTTP 200 to Meta immediately, and processes 
-    the message in a background task to prevent timeouts and retries.
-    """
-    # ✅ CRITICAL: Always return 200 to Meta, no matter what happens
+    """Receives incoming WhatsApp text and interactive button payload from Meta."""
     try:
         body = await request.json()
     except Exception:
         return JSONResponse(status_code=200, content={"status": "ok"})
 
     try:
-        # Navigate the nested webhook payload structure
         entry = body.get("entry", [{}])[0]
         changes = entry.get("changes", [{}])[0]
         value = changes.get("value", {})
         messages = value.get("messages", [])
 
         if not messages:
-            # Status update (delivered, read, etc.) — acknowledge and ignore
             return JSONResponse(status_code=200, content={"status": "ok"})
 
-        # Process the first message
         msg = messages[0]
         msg_type = msg.get("type", "")
         sender_phone = msg.get("from", "")
         message_id = msg.get("id", "")
 
-        # ✅ Check if we have already processed this message ID to prevent duplicates
         if message_id in processed_message_ids:
-            print(f"  ⏭️ Duplicate message received (ID: {message_id}). Ignoring.")
             return JSONResponse(status_code=200, content={"status": "ok"})
         
-        # Add to processed set
         processed_message_ids.add(message_id)
-        
-        # Limit size of processed_message_ids to prevent memory leak
         if len(processed_message_ids) > 1000:
-            # simple clear, realistically we don't receive 1000 messages in the timeout window
             processed_message_ids.clear()
             processed_message_ids.add(message_id)
 
-        # We only handle text messages for now
-        if msg_type != "text":
-            send_message(
-                sender_phone,
-                "🙏 I can only process text messages right now. Please send me a text!"
-            )
+        user_message = ""
+        if msg_type == "text":
+            user_message = msg["text"]["body"].strip()
+        elif msg_type == "interactive":
+            interactive = msg.get("interactive", {})
+            if interactive.get("type") == "button_reply":
+                user_message = interactive.get("button_reply", {}).get("id", "")
+        else:
+            send_message(sender_phone, "🙏 Please select one of the buttons or send a text message!")
             return JSONResponse(status_code=200, content={"status": "ok"})
 
-        user_message = msg["text"]["body"].strip()
-        print(f"\n  📩 Message from {sender_phone}: {user_message}")
+        print(f"\n  📩 Message/Payload from {sender_phone}: {user_message}")
 
-        # ✅ Process the message in a background task so we can return 200 OK to Meta instantly
         background_tasks.add_task(process_whatsapp_message, sender_phone, message_id, user_message)
-
-        # ✅ Always return 200 to Meta instantly
         return JSONResponse(status_code=200, content={"status": "ok"})
 
     except Exception as e:
-        # ✅ Even on total failure — return 200 so Meta doesn't disable the webhook
         print(f"  ❌ Webhook error: {e}")
         return JSONResponse(status_code=200, content={"status": "ok"})
